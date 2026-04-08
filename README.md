@@ -1,6 +1,44 @@
 # Red Pitaya Shenanigations
 
-## Downloading Software and Connecting to Red Pitaya via SSH
+This aims to be a guide on how to set up and use a Red Pitaya FPGA within the context of an AMO lab. It's based on my experience figuring out how to use the chip to lock the Weld Lab HeNe laser to a stable amplitude. 
+My workflow is Linux-centric, so the steps for flashing the board and configuring network settings will be significantly different from Windows. If demand grows I'll consider writing a Windows analogue. The other sections are mostly system-agnostic, since Red Pitaya is accessed through SSH and runs Linux.
+
+# Hardware Properties and Significance 
+
+## General Specs
+
+Current lab version is `STEM 125-14 Gen 2`. 
+
+Based on AMD (Xilinx) Zynq 7010 SoC
+
+Input/output channel properties as listed on their documentation:
+```
+ADC: 2 channels, 14-bit, 125 MS/s, DC-50 MHz
+DAC: 2 channels, 14-bit, 125 MS/s, DC-50 MHz
+Digital I/O: 16 GPIOs @ 3.3V
+Analog I/O: 4 inputs (12-bit), 4 outputs (8-bit)
+Jitter Performance: 20 ps RMS @ 40 MHz
+```
+
+- 125 MS/s means that a single cycle is 8 ns. 
+- 14-bit means there are 2^14 (16384) distinct voltage levels
+- Digital/analog IOs are slower and can be used for temperature sensors + other non-critical stuff
+- Jitter performance: by how off the signal is (uses RMS value). This is very low jitter (good)
+- Also has 512 MB RAM for Linux OS - not terrible but no heavy lifting
+
+## Setting ADC Input Attenuation
+
+This step is important! 
+
+The two ADC (IN 1 and IN 2) channels on the RP have two modes of operation - low and high voltage.
+The low-voltage mode has a range of plus minus 1V, while the high-voltage mode has a range of plus minus 20V.
+If you run a photodiode or some other output source on the LV range, you could potentitally fry the op-amp (the input channel will be unusable).
+
+If you take a look on the board, you'll see there are small black jumpers on the two input channels. You'll want to move them from 'LV' to 'HV' (look at the little letters on the board) before you take any input from high-voltage sources.
+
+Note that the software does not know that you've moved these jumpers! If you're using the Red Pitaya GUI, make sure to select the corresponding LV/HV mode, and if you're writing custom scripts or using the CLI take this into account when doing math on raw integer values. 
+
+# Flashing Linux Image to Red Pitaya 
 
 This is for Linux! Which is highly recommended. Windows is similar but will require Balena Etcher instead of `dd` and probably clicking around some hidden menus to find IPs etc.
 
@@ -42,21 +80,75 @@ Something like this, with `mmcblk0` being the MicroSD card
 [I] ~/Downloads❯ sudo umount /dev/mmcblk0
 ```
 
-Plug in Ethernet. Go to IPv4 configuration. Change to `<Shared>`. Hit `<OK>`. Deactivate and reactivate.
+# Connecting to Red Pitaya via Ethernet
 
-Get device IP and neighbor IPs
+This assumes your Red Pitaya is lying next to your laptop with nothing plugged in. 
+
+- Connect the Red Pitaya to power.
+- Wait for solid blue and green light and flashing red/yellow lights. 
+- Connect Ethernet to your laptop.
+- Check system connections using
 ```
-[I] ~/Downloads❯ nmcli device show enp0s20f0u4 | grep IP4.ADDRESS
-[I] ~/Downloads❯ ip neighbor 
+nmcli connection show
+```
+- Look for connection type `ethernet`. If it exists, it will likely be called 'Wired connection 1'.
+- We want to program this port for connecting to Red Pitaya. Use the following command:
+```
+sudo nmcli con add type ethernet ifname [DEVICE] con-name RP-Direct ipv4.method shared
 ```
 
-SSH into Red Pitaya
+- This adds an ethernet connection at the device specified. In my case it is called `enp0s31f6`, but this depends on the laptop your are using.
+- The `shared` protocol is necessary since it assigns a static IP to your laptop, making it act as a router. Basically instead of having the Red Pitaya and laptop waiting for each other's IPs to get assigned the laptop takes the lead. 
+- Now activate the connection:
+```
+sudo nmcli con up RP-Direct
+```
+
+- See if there are any neighboring IPs on the device (ethernet port):
+```
+ip neighbor show dev [DEVICE] 
+```
+
+- If a device is shown, good. Skip to the SSH step.  
+- If not, check whether there's an active link between the laptop and the RP:
+```
+ip link show [DEVICE]
+```
+
+- If you get an output including `enp0s31f6: <BROADCAST,MULTICAST,UP,LOWER_UP>`, it means that they can see each other but the RP didn't get assigned an IP yet. 
+- Try running:
+```
+sudo ip addr add 10.42.0.1/24 dev [DEVICE]
+```
+This particular IP is used since `10.42.x.x` is the standard range for the Linux 'shared' method, and `.1` is reserved for the 'gateway' or main node on that network.
+
+- If the address is shown as 'already assigned', it means that the RP either timed out or didn't boot. 
+- Unplug the Red Pitaya for a few seconds and plug it back in. If the ethernet lights are blinking, you're good. Otherwise the board may be fried.
+
+- Ping every address on hte network:
+```
+ping -I enp0s31f6 10.42.0.255 -b
+```
+
+- Now check for neighbors again:
+```
+ip neighbor show dev enp0s31f6
+```
+- You should get an entry with the RP's MAC address.
+- Ping the listed IP address
+```
+ping [ADDR]
+```
+This is not the MAC address. So for example I would write `ping 10.42.0.98`.
+
+- If you receive packets, the connection is up. You can now SSH into the RP.
+- SSH into Red Pitaya
 ```
 ssh root@10.42.0.98
 ```
 Password `root`
 
-Should get this message 
+- Should get this message 
 ```
 Welcome to Ubuntu 22.04.5 LTS (GNU/Linux 5.15.0-xilinx armv7l)
 
@@ -82,91 +174,60 @@ Last login: Wed Apr 23 05:18:29 2025
 root@rp-f0f789:~# 
 ```
 
-## Setting up SSH for Remote Access
+# Setting Terminal Profile
 
-This allows for connecting to the device without having an Ethernet wire attached to the laptop.
-
-More useful for practical applications but does require a router. So I'll do this later after getting some programs to run.
-
-## Hardware Properties and Significance 
-
-Current lab version is `STEM 125-14 Gen 2`. 
-
-Based on AMD (Xilinx) Zynq 7010 SoC
-
-Input/output channel properties as listed on their documentation:
+Red Pitaya uses a very minimal terminal profile, so it can give 'unknown terminal type' issues depending on the system that you're using. In order to avoid this, you can configure the terminal profile:
 ```
-ADC: 2 channels, 14-bit, 125 MS/s, DC-50 MHz
-DAC: 2 channels, 14-bit, 125 MS/s, DC-50 MHz
-Digital I/O: 16 GPIOs @ 3.3V
-Analog I/O: 4 inputs (12-bit), 4 outputs (8-bit)
-Jitter Performance: 20 ps RMS @ 40 MHz
+vi ~/.bashrc
+```
+Inside the file, scroll to the bottom using `G` and type
+```
+export TERM=xterm
+```
+Then press esc and type `:wq` to save and exit.
+
+To apply saved settings, type:
+```
+source ~/.bashrc
 ```
 
-- 125 MS/s means that a single cycle is 8 ns. 
-- 14-bit means there are 2^14 (16384) distinct voltage levels
-- Digital/analog IOs are slower and can be used for temperature sensors + other non-critical stuff
-- Jitter performance: by how off the signal is (uses RMS value). This is very low jitter (good)
-- Also has 512 MB RAM for Linux OS - not terrible but no heavy lifting
+To test that this works, you can type a command like `clear` and check that it works properly.
 
-## Writing Software for Red Pitaya
+# System Check
 
-### General Overview
+Before using a Red Pitaya it's generally a good idea to check whether the board is fully functional to avoid issues down the line. Checking everything is probably overkill but you'll want to at least do the DAC/ADCs and whatever additional components you're using, and to leave the other checks for troubleshooting if you run into issues.
 
-The software architecture is a pretty minimal Ubuntu 22.04 installation with some additional FPGA utilities. According to the docs,
+## System Check - DACs and ADCs
+
+It's a good idea to check that the board isn't fried before using it. If you have already been able to SSH in, good; however, it is still possible for certain DAC/ADC ports to be broken so it's worth checking.
+
+Since Red Pitaya has two DAC and ADC ports, it's actually possible to do this without any external hardware apart from an SMA-SMA cable. You can do this via CLI or graphically. 
+
+### Using Red Pitaya GUI 
+
+- Type the Red Pitaya's IP in your browser: `10.42.0.98`.
+- Connect and SMA-SMA cable between IN 1 and OUT 1
+- Go to the 'Oscilloscope' app.
+- Go to OUT 1. Set it to a SINE wave at 1 V. Press ON. 
+- Now go to IN 1 and click SHOW. 
+- You should see a sine wave. To zoom out on the timescale, click the +/- buttons on the circular thing on the bottom right.
+- Repeat this for IN 2 and OUT 2. 
+- If one of these is broken, you'll need to check whether it's the input or output channel. So try a different combination, like IN 1 and OUT 2, to see which one is broken.
+
+### Using Command Line
+
+This is actually easier/quicker in my opinion, though it doesn't show a nice graph. 
+
+- You can generate and receive sine waves for some combination of inputs and outputs:
 ```
-    Linux Kernel - Modified kernel with custom drivers for FPGA communication and peripherals
-    System Libraries - Standard Linux libraries plus Red Pitaya-specific APIs
-    Applications - Web-based applications, command-line tools, and background services
-    FPGA Interface - Drivers and APIs for communicating with the FPGA hardware
+generate 1 1 1000 sine
+acquire 1024 1
 ```
-
-The recommended dev approach is
+The syntax for the commands is:
 ```
-Access Red Pitaya - Connect via SSH or serial console
-Choose Your API - C++ for performance, Python for ease
-Develop & Test - Write code, test on device
-Deploy - Copy to Red Pitaya or build into package
+generate [channel] [amplitude] [frequency] [waveform]
+acquire [number of samples] [acquisition frequency]
 ```
-Will need to look at how limited Python is for practical applications and RTIO - not sure how well it is adapted for the FPGA libraries.
-
-Not sure about what environments are suggested for the develop & test / deploy segments.
-
-It's also possible to directly modify Red Pitaya at the OS level (custom Linux kernel etc.)  but this is probably not necessary for our purposes.
-
-### Writing Some Code
-
-I'll use Python to get some quick tests working. But C++ is probably better for anything hard. I imagine Python would lag if registers need to be rapidly reallocated or something. 
-
-First, we can test the signal I/O for the `IN 1` and `OUT 1` ports. I've connected them using an SMA cable.
-
-Running the following code in the command line:
-```
-root@rp-f0f789:~# generate 1 1.0 1250000 sine
-root@rp-f0f789:~# acquire 1024 1
-```
-This generates a 1.0 V, 1.25 MHz sine wave on OUT 1. IN 1 then 'acquires' 1024 samples. These integers represent the voltage level.
-
-```
-   2475       7
-   2273       5
-   2050      10
-   1818       0
-   1579       0
-   1321       9
-   1102      -4
-    832       0
-    575       2
-    330       3
-     74       1
-   -191      -2
-   -438       1
-   -703      -2
-   -962       0
-  -1204      -2
-```
-The left number is what's being input to channel one (remember it's 14 bits so the range is from around -8000 to 8000) and the right side is channel 2, which looks like some ground noise/interference. 
-
 Interestingly enough the argument for the `acquire` command doesn't actually indicate the channel!
 
 These are the properties:
@@ -176,33 +237,126 @@ These are the properties:
 
 So using 1 gives the fastest possible sampling rate on the board.
 
-Using a higher number leads to values changing a lot faster, since (in this case) only every 64 inputs are sampled:
+## System Check - Voltage Rails
+
+It's a good idea to check whether the voltage rails responsible for delivering power to different parts of the board are functional. 
+
+Red Pitaya has a command for this:
 ```
-root@rp-f0f789:~# acquire 64 64 
-    154      -7
-  -3258      -4
-   4033      10
-  -1858       3
-  -1640       5
-   3977       0
-  -3415       1
-    372       1
-   2934       3
-  -4107      -2
+monitor -ams
 ```
 
-```
-[I] ~❯ ip link show
-211: enp0s20f0u4: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 1500 qdisc fq_codel state UP mode DEFAULT group default qlen 1000
-    link/ether 00:e0:4c:68:04:63 brd ff:ff:ff:ff:ff:ff
-```
-This is the correct one because it's `enp` (ethernet) and `UP`.
- ```
- [I] ~❯ ip neighbor show dev enp0s20f0u4
-10.42.0.98 lladdr 00:26:32:f0:f7:89 REACHABLE 
- ```
+Check the following output values:
+- Temp: Should be in 0-85C range
+- VCCPINT: FPGA core. Should be around .96-1.04 V (target 1.0 V). If it's something like <.90 or >1.10 the logic becomes unstable. 
+- VCCPAUX: Auxilary circuits. Should be around 1.71-1.89 V (target 1.8 V).
+- VCCDDR: RAM power. Should be around 1.28-1.42 V (target 1.35 V).
 
-Typing `10.42.0.98` in the browser we get a nice GUI. It has apps for scopes, PID and other stuff.
+## System Check - Software and Calibration
+
+### Calibration Constants
+
+Red Pitaya has a calibration procedure for ensuring whether factory-stored coefficients for voltage offsets and similar things are accurate. If these drift too much your math and PID/locking will be innacurate. 
+
+- Run the following calibration command:
+```
+calib -r
+```
+If you got a table full of random integers, congratulations. If the board was blank/corrupted, you'd get a bunch of 1s and 0s and would likely need to re-flash the OS. 
+
+### Xilinx FPGA Driver Manager
+
+This is for checking whether the Xilinx Zynq FPGA manager is registered correctly. Run:
+```
+dmesg | grep -i "fpga"
+```
+If you get 'FPGA driver registered' you're all good. Otherwise again, you probably want to re-flash. I can't really imagine this being an issue unless you used Vivado to flash custom gateware. 
+
+### Red Pitaya Service 
+
+In order to run many features Red Pitaya relies on a web server. You can check whether it's active by running:
+```
+systemctl status redpitaya_nginx
+```
+
+The service runs at the OS level so any troubleshooting would involve messing around with Linux service managers etc.
+
+## System Check - Slow IO
+
+Haven't used these yet.
+
+## System Check - Extension Connectors
+
+Haven't used these yet.
+
+# Writing Programs Using PyRPL 
+
+## Installation
+
+PyRPL allows for interfacing with the Red Pitaya using Python. You should install it on your host machine. I'll use a `pip` virtual environment (venv).
+
+Installing the venv:
+```
+python3 -m venv pyrpl-env
+source pyrlp-env/bin/activate
+```
+
+Installing PyRPL and PyQt5:
+```
+pip install --upgrade pip
+pip install pyrpl
+pip install PyQt5
+```
+
+You may also need to install an older version of Numpy (come back here if you get `np.VisibleDeprecationWarning`):
+```
+pip install "numpy<2"
+```
+
+
+
+## Running a Test Script 
+
+
+
+## Controlling IO Using PyRPL
+
+# Reading Input from an External Source 
+
+For this example, we'll read a signal from the ThorLabs PDA100A2 photodiode. 
+
+## Equipment Specs
+
+Red Pitaya STEM 125-14 Gen 2 
+    ADC: Max 20 V input in HV setting
+    DAC: Max 1 V output 
+HeNe Laser 
+    Around 3.7 V output 
+Gooche and Housego 3200-1214 AOM 
+    Center frequency 200 MHz 
+    Takes up to 20 W RF power 
+ThorLabs PDA100A2 Photodiode 
+    Max 10 V RF output
+IntraAction Model DE Series Deflection Driver (200 MHz) 
+    AM Input: Max 1 V 
+    RF Output: ?
+
+## Testing IO 
+
+Before accounting for any scaling factors for the raw voltage reading, we'll first test the output of the photodiode using the Red Pitaya scope app. 
+
+I've set the jumper to HV mode to not destroy the ADC port. Photodiode is set to zero gain.
+
+It appears that the input is working correctly - when using the scope app with HV mode, the input goes from 0 to 1.5 V when the RF signal for driving the AO is turned from 0-10 on the ZS/GM DP2 generator. However, laser is somewhat poorly aligned - it looks like further calibration is necessary.
+
+After some adjustments got a 1st-order diffraction reading of around 3.5 V.
+
+It seems like the OUT 1 to AM Input on the RF box works fine but only delivers power from 0 to 0.8 V. 
+
+
+
+## Ensuring Correct Readings 
+
 
 
 
