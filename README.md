@@ -355,8 +355,5 @@ It seems like the OUT 1 to AM Input on the RF box works fine but only delivers p
 
 
 
-## Ensuring Correct Readings 
-
-
 
 
