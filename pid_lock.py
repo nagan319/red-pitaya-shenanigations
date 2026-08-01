@@ -17,6 +17,7 @@ itself is unaffected by this - only trace-based scope monitoring is.
 """
 
 import time
+import datetime
 import numpy as np
 from pyrpl import Pyrpl
 
@@ -45,7 +46,7 @@ SAMPLE_WINDOW_S = 0.05
 
 # Wall clock seconds between status outputs
 MONITOR_INTERVAL_S = 0.5
-SAVE_PATH = "lock_monitor.csv"
+SAVE_PATH = f"lock_monitor_{datetime.datetime.now():%Y%m%d_%H%M%S}.csv"
 
 # Connecting to RP
 print("Connecting to Red Pitaya...")
@@ -116,6 +117,8 @@ try:
 
 except KeyboardInterrupt:
     print("\nStopped.")
+except Exception as e:
+    print(f"\nMonitoring loop failed ({e!r}). Saving data collected so far.")
 
 # ── Save ──────────────────────────────────────────────────────────────────────
 

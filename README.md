@@ -293,31 +293,73 @@ Haven't used these yet.
 
 ## Installation
 
-PyRPL allows for interfacing with the Red Pitaya using Python. You should install it on your host machine. I'll use a `pip` virtual environment (venv).
+PyRPL allows for interfacing with the Red Pitaya using Python. You should install it on your host machine, not the Red Pitaya itself. I'll use a `pip` virtual environment (venv).
 
 Installing the venv:
 ```
-python3 -m venv pyrpl-env
-source pyrlp-env/bin/activate
+python3 -m venv pyrpl-venv
+source pyrpl-venv/bin/activate
 ```
 
-Installing PyRPL and PyQt5:
+Installing PyRPL:
 ```
 pip install --upgrade pip
-pip install pyrpl
-pip install PyQt5
+pip install pyrpl==0.9.3.6
 ```
+
+**Important: version-match the board.** PyRPL isn't just a Python client - the first time it connects, it can try to push a matching server binary + FPGA bitstream onto the Red Pitaya over SSH if it thinks the versions don't match. If your host's PyRPL version is newer than what's already deployed on the board, this reflash attempt is flaky (SSH drops mid-transfer) and afterwards the board is left in a half-updated state where certain FPGA registers just silently read back `0` instead of real values, which shows up later as bizarre `ZeroDivisionError`s deep in unrelated modules.
+
+Check what's already on the board before picking a version:
+```
+ssh root@10.42.0.98 "ls /root/pyrpl*"
+```
+Install that exact version in your venv (`pip index versions pyrpl` to see what PyPI has available - at time of writing, `0.9.3.6` is both the latest release and what ships on the board). Don't `pip install pyrpl` blindly and hope for the best.
 
 You may also need to install an older version of Numpy (come back here if you get `np.VisibleDeprecationWarning`):
 ```
 pip install "numpy<2"
 ```
 
+## Running a Test Script
 
+This repo's `test.py` is a connectivity + sanity check, not just a "does it connect" script. Getting a `Pyrpl(...)` object back doesn't actually prove the board is working - PyRPL can report a successful connection while individual register reads silently return garbage. So the script does two real round-trips through the FPGA:
 
-## Running a Test Script 
+1. Writes a distinctive value to a hardware register (`scope.decimation`) and reads it back, confirming write/read actually round-trips instead of silently no-opping.
+2. Reads live raw samples off both ADC input channels and checks they're not a degenerate constant (all zeros, stuck value), confirming real analog silicon is being sampled rather than a stub/cached response.
 
+Run it with:
+```
+python3 test.py
+```
+(Or with the venv unactivated in the current shell: `path/to/pyrpl-venv/bin/python3 test.py`.)
 
+Expected output looks like:
+```
+INFO:pyrpl.redpitaya:Successfully connected to Redpitaya with hostname 10.42.0.98.
+Connected to: 10.42.0.98
+PASS: register write/read-back (8192)
+PASS: in1 acquired 16384 samples, mean=0.0005 V, std=0.0004 V
+PASS: in2 acquired 16384 samples, mean=-0.0005 V, std=0.0004 V
+
+All checks passed -- board is genuinely responding, not just connecting.
+```
+(Small nonzero mean/std with nothing plugged into the inputs is normal - that's the ADC noise floor.)
+
+### Gotchas I ran into getting this working
+
+- **`Pyrpl(hostname=...)` with no `config=` hangs/crashes.** If you don't pass a `config` name, PyRPL falls into an interactive "pick a config file" prompt that's broken under Python 3 (`raw_input` resolves to a module, not a function, so it throws `TypeError: 'module' object is not callable`). Always pass an explicit `config="some_name"`.
+- **PyRPL's `gui=False` kwarg does NOT disable the GUI long-term.** It only suppresses the interactive config-file-selection prompt on first run. Whether PyRPL tries to build Qt widgets on every subsequent run is controlled by a separate `gui` key persisted inside the config YAML (`~/pyrpl_user_dir/config/<name>.yml`, under the `pyrpl:` section) and defaults to `true`. Set it to `false` there once and it sticks:
+  ```yaml
+  pyrpl:
+    gui: false
+  ```
+- **Default auto-loaded software modules can crash against this board's FPGA image.** By default PyRPL loads `NetworkAnalyzer`, `SpectrumAnalyzer`, `CurveViewer`, `PyrplConfig`, and `Lockbox` in addition to the core hardware managers. On this board/bitstream combo, `NetworkAnalyzer` hits a `ZeroDivisionError` reading a `minbw` register that comes back as `0`. Since none of these are needed for basic I/O, they're disabled by setting `modules: []` in the same config file:
+  ```yaml
+  pyrpl:
+    modules: []
+  ```
+- **`scope.curve()` / `scope.curve_async()` can hang forever in a headless script.** These use an async future that needs a running Qt or asyncio event loop to resolve, which a plain script doesn't have. Read `scope._rawdata_ch1` / `scope._rawdata_ch2` directly instead - same underlying register read, no future/event-loop machinery involved.
+- **Use whichever venv actually matches the board's PyRPL version**, and invoke its Python binary directly (`pyrpl-venv/bin/python3 script.py`) rather than relying on `source pyrpl-venv/bin/activate` inside a one-shot non-interactive shell - activation doesn't always reliably take effect there.
 
 ## Controlling IO Using PyRPL
 
