@@ -268,7 +268,7 @@ def main():
 
     fig = plt.figure(figsize=(11, 11))
     fig.canvas.manager.set_window_title("Red Pitaya IO Monitor")
-    gs = fig.add_gridspec(3, 1, left=0.16, right=0.97, top=0.93, bottom=0.06, hspace=0.45)
+    gs = fig.add_gridspec(3, 1, left=0.22, right=0.97, top=0.93, bottom=0.06, hspace=0.45)
     ax_sel = fig.add_subplot(gs[0])
     ax_rms = fig.add_subplot(gs[1], sharex=ax_sel)
     ax_out = fig.add_subplot(gs[2], sharex=ax_sel)
