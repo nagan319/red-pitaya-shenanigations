@@ -1,31 +1,53 @@
 #!/usr/bin/env python3
 """
-Live GUI monitor + PID tuner for IN1, IN2, OUT1, OUT2 -- run this while
-pid_lock.py or anything else may already be connected to the board.
+Live GUI monitor + PID tuner for a Red Pitaya IN/OUT pair -- run this
+while pid_lock.py or anything else may already be connected to the board.
 
-IN1/IN2 are read via rp.scope._rawdata_ch1/_rawdata_ch2 (raw FPGA scope
-register reads, left at their default routing: ch1->in1, ch2->in2). This
-was chosen over rp.sampler after live debugging showed rp.sampler.in1/
-in2/out1/out2 reads a hardcoded 0.0 on this board's current bitstream --
-confirmed with a real signal physically present and independently verified
-on both a bench scope and the Red Pitaya's own web Oscilloscope app, and
-confirmed NOT fixed by rebooting the board. rp.scope._rawdata_chN, by
-contrast, reads real live data at default routing.
+A radio selector picks IN1 (paired with OUT1) or IN2 (paired with OUT2).
+Both members of the pair are read live via the scope's two channels:
+ch1 routed to the selected input, ch2 routed to its paired output. This
+is a hardware constraint, not a design choice -- there is only one scope
+with two channels, so simultaneously verified live readback of all four
+signals (IN1/OUT1/IN2/OUT2) isn't possible; you get one full pair at a
+time; switching the selector re-routes both channels immediately.
 
-Each poll grabs a full scope acquisition buffer (data_length samples, ~8ms
-at the default decimation=64) for each channel and takes its mean as that
-poll's voltage reading. "RMS" here is the rolling standard deviation of
-that mean-value trace over the trailing window (not the standard deviation
-*within* one 8ms buffer -- that would measure instantaneous ripple, not
-"how much has this signal been drifting lately"). A radio selector picks
-the window length: "short: PID calibration" (25ms, effectively un-averaged
--- shows real transient/ringing while tuning gains) or "long: steady-state
-evaluation" (2.5s -- shows residual drift once locked).
+Both channels are read via rp.scope._rawdata_ch1/_rawdata_ch2 (raw FPGA
+scope register reads), NOT rp.sampler -- live debugging showed
+rp.sampler.in1/in2/out1/out2 reads a hardcoded 0.0 on this board's
+current bitstream, confirmed with a real signal physically present and
+independently verified on both a bench scope and the Red Pitaya's own
+web Oscilloscope app. The scope's input-mux (rp.scope.input1/input2,
+used here to route ch2 to out1/out2) was *also* found broken earlier in
+this board's debugging session -- writes appeared to succeed but the
+physical channel never actually changed. That, like the flat-zero-IN1
+bug below, turned out to be a symptom of an underlying corruption that a
+full FPGA reflash plus a physical power cycle (a soft reboot alone
+wasn't enough) eventually cleared; the mux now works, confirmed directly
+by reading OUT1 while a PID loop was actively driving it to a known
+setpoint and seeing the readback track it.
 
-IN1 and IN2 typically sit at very different DC levels (only one has the
-laser on it), so a radio-button selector picks which one drives the
-"selected channel" trace/RMS panel; the other channel's RMS panel is
-hidden (not just switched) so the visible one expands to fill the space.
+Getting a live *value* out of rp.scope._rawdata_chN also requires
+explicitly calling rp.scope._start_acquisition() and waiting out one
+acquisition's duration (data_length*decimation/125e6 seconds) before
+each read -- both channels share one trigger, so this only needs to
+happen once per poll, not once per channel. Earlier in this board's
+debugging session it appeared safe to just read _rawdata_chN repeatedly
+with no re-arming at all and still get live data; after the reflash and
+power cycle above, that stopped being true and every channel read back a
+constant 0 regardless of the real signal, even while it was being
+actively changed. The free-running behavior was itself a symptom of the
+same corruption fixed by the reflash/power-cycle, not correct scope
+behavior -- a properly-behaved board only refreshes the buffer when
+explicitly re-armed, so that's what this script does every poll now.
+
+"RMS" is the rolling standard deviation of the selected input's
+mean-value trace over the trailing window (not the standard deviation
+*within* one acquisition buffer -- that would measure instantaneous
+ripple, not "how much has this signal been drifting lately"). A second
+radio selector picks the window length: "short: PID calibration" (25ms,
+effectively un-averaged -- shows real transient/ringing while tuning
+gains) or "long: steady-state evaluation" (2.5s -- shows residual drift
+once locked).
 
 Y-axis autoscaling looks only at the last ~2s of each buffer, not the
 full displayed history, so a transient still visible near the left edge
@@ -35,67 +57,117 @@ view.
 PID panel: P/I fields (D is a text field for symmetry but is a no-op --
 this PyRPL build's Pid class has the D register commented out upstream,
 same as pid_lock.py's own "D is for do not use!" note) plus "Engage PID"
-(arms rp.pid0 on the selected channel: input=inN, output_direct=outN,
-setpoint = the channel's current reading, output clamped to
+(arms rp.pid0 on the selected pair: input=inN, output_direct=outN,
+setpoint = the input's current reading, output clamped to
 [--out-min-voltage, --out-max-voltage]) and "Apply Gains" (pushes the P/I
-fields to the already-armed loop without resetting the lock). Both actions
-drive REAL DAC output voltage the moment you click Engage -- treat it like
-you would pid_lock.py.
+fields to the already-armed loop without resetting the lock). Both
+actions drive REAL DAC output voltage the moment you click Engage --
+treat it like you would pid_lock.py.
 
-Every Engage/Apply click also freezes the selected-channel and RMS traces
-since the *previous* click as a faded "ghost" line, and restarts the live
-trace from x=0, both sharing the same relative time axis -- so the ghost
-(left of x=0) and the new live trace (right of x=0) sit directly next to
-each other at matching scale, letting you compare before/after a gain
-change by eye. OUT1/OUT2's panel keeps absolute elapsed time (unaffected
-by Engage/Apply) since it isn't part of the before/after comparison.
+The input/RMS/output panels display as a fixed-width sweep, like a
+strip-chart recorder, not a scrolling window: the x-axis is always
+[0, --sweep-window] seconds, and once a sweep fills that box, it freezes
+in place as a faded "ghost" (drawn on that SAME x-range, not shifted
+anywhere) while a fresh live sweep starts drawing at x=0 on top of it --
+so the previous sweep stays visible underneath the new one at matching
+scale the whole time, instead of scrolling off-screen. Clicking Engage or
+Apply also triggers this reset immediately (in addition to it happening
+automatically every --sweep-window seconds), so you get a clean sweep
+boundary right when you change a gain, letting you compare before/after
+by eye. Switching the IN1/IN2 selector clears history outright (no ghost)
+rather than plotting one channel's data next to the other's, since
+they're unrelated signals.
 
-The actual pid.* register writes triggered by Engage/Apply run on a
-background thread, not the main/plotting thread. Live debugging found
-this board's register access is unpredictably flaky at a broader level
-than initially thought -- not just specific registers (pid.i and
-pid.max_voltage reads hang indefinitely while writing the exact same
-attributes is instant), but occasionally the connection/module-construction
-sequence itself. There is no software fix for genuinely flaky FPGA
-register access, so instead of letting a hung register write freeze the
-whole Qt event loop (which is what "Engage PID" used to do -- looks like
-the whole app crashed, but it's actually just permanently blocked on a
-socket read), the write happens off the main thread so the plot keeps
-updating and the rest of the UI stays responsive even if that one
-operation never returns. The PID status panel shows "in progress" while
-a write is pending; if it never clears, that particular click hit a hung
-register and the fix is to restart the script (there's no clean way to
-cancel a blocked socket read from Python).
+The RMS panel also shows a numerical ghost-vs-live comparison (top
+right): the average RMS of the just-completed sweep vs. the running
+average of the current sweep, plus the percent difference between them
+(green/negative = current sweep is quieter, red/positive = worse) --
+this is the direct answer to "is the PID actually helping", since eyeing
+two jittery lines against each other is unreliable but comparing two
+sweep-average numbers isn't.
 
-OUT1/OUT2 monitoring is still read via rp.sampler as a best effort -- no
-verified-working hardware readback exists for them on this board (see the
-Sampler/Scope-mux debugging above); treat that trace as unverified. This
-does NOT affect the PID's actual output -- rp.pid0 drives the DAC directly
-in hardware, independent of whether we can read it back in software.
+The pid.* register writes triggered by Engage/Apply go through the SAME
+single `rp` connection the scope polling uses, run synchronously on the
+main thread (not threaded, not on a second connection). That's the
+result of ruling out two fancier designs during live debugging, in order:
+  1. First attempt read pid.* back to show status. Individual registers
+     (pid.i, pid.max_voltage) hang indefinitely on read on this board,
+     even though writing the exact same attributes is instant -- fixed
+     by never reading pid.* back at all; track what was written in
+     pid_cache instead.
+  2. Second attempt moved the writes to a background thread to survive a
+     hang without freezing the GUI. But PyRPL's MonitorClient has no
+     thread lock, so racing it against the main thread's concurrent
+     scope polling corrupted state instead -- this surfaced first as a
+     Qt crash ("QObject::startTimer: Timers can only be used with
+     threads started with QThread") when the connection was opened
+     lazily on the background thread, and even after fixing that by
+     connecting eagerly on the main thread, a *second* connection
+     (its own port/monitor_server, meant to keep it off the main
+     connection entirely) turned out to cause its own problem: running
+     two concurrent monitor_server processes against the same board
+     produces bus contention that hangs the *other* connection's reads
+     -- confirmed directly: 10/10 scope reads succeed with just the main
+     connection open, but hang as soon as a second connection is also
+     open, even though neither connection is doing anything else at the
+     time.
+So: one connection, synchronous, write-only. This can't fully protect
+against a write itself hanging (rare in testing -- writes have been
+consistently instant, ~0.001s, across every register on this board this
+session, unlike reads), but it avoids both failure modes above. If a
+write ever does hang, the whole GUI will freeze (no thread to isolate it
+this time), and the fix is to restart the script.
 
-Connects with pyrpl.redpitaya.RedPitaya directly (the low-level connection
-class) instead of the full Pyrpl(...) wrapper, for two reasons:
-  1. Pyrpl(...) also builds the NetworkAnalyzer software module, whose
-     setup() reads a "minbw" hardware register that intermittently reads
-     back 0 on this board, causing a ZeroDivisionError on connect.
-  2. It lets us run under our own monitor_server process (distinct port
-     and binary name) instead of the default one, so connecting this
-     script does not kill/restart the monitor_server that another PyRPL
-     script (e.g. pid_lock.py) may already be using.
+This board's register-read flakiness itself was a real, separate problem
+during debugging -- neither a soft reboot nor a full FPGA reflash alone
+fully eliminated it; only after both a reflash AND a physical power
+cycle did register reads and the scope's mux/re-arm behavior become
+reliable. If things go flaky again, that combination (not just a reboot)
+is the thing to try.
+
+Connects with the full pyrpl.Pyrpl(...) wrapper (not the bare
+pyrpl.redpitaya.RedPitaya class this script used earlier), using a
+freshly-generated, never-reused config file that sets `modules: []`.
+Both parts of that matter, found by direct debugging:
+  - `modules: []` is needed because Pyrpl(...) by default also builds the
+    NetworkAnalyzer software module, whose setup() reads a "minbw"
+    hardware register that intermittently reads back 0 on this board,
+    causing a ZeroDivisionError on connect. Passing `modules=[]` as a
+    kwarg does NOT work -- Pyrpl(...) kwargs are written to the
+    *redpitaya* branch of the config, not the *pyrpl* branch, so it has
+    to be pre-written into the config file itself before connecting.
+  - The *full* Pyrpl wrapper turned out to be required, not optional:
+    setting pid.input (or any DSP-routed attribute) validates against
+    `module.pyrpl`, a property that walks parent.parent... until it
+    finds a real Pyrpl instance. Bare RedPitaya has no such instance in
+    its object graph (its own .parent is itself), so that walk never
+    terminates -- an actual infinite loop, not a hardware hang, and the
+    reason "Engage PID" froze even after every hardware-flakiness fix
+    (isolated connection, background thread, single-connection rewrite)
+    still failed to help. This was the real bug the whole time.
+  - The config name includes the PID so it's never reused -- pyrpl saves
+    module state back into the config file continuously, and reusing a
+    fixed name would risk auto-restoring a previous session's pid0
+    input/output_direct/p/i on connect and silently re-arming the loop
+    before you ever click anything. A fresh name each run means Engage
+    always starts from a clean, explicit, disengaged state.
 reloadfpga is forced off so this never reflashes the FPGA (which would
-glitch/reset a concurrently running PID loop).
+glitch/reset a concurrently running PID loop), and port/monitor_server_name
+are kept distinct from PyRPL's defaults so connecting this script doesn't
+kill/restart a monitor_server another script (e.g. pid_lock.py) may
+already be using.
 
 Run with (from repo root):
 
     pyrpl-venv/bin/python3 monitor_gui.py
 
-Optional flags: --hostname, --port, --window, --interval, --decimation,
---adc1-scale, --adc2-scale, --p-init, --i-init, --out-min-voltage,
---out-max-voltage. Run with --help for details.
+Optional flags: --hostname, --port, --sweep-window, --interval,
+--decimation, --adc1-scale, --adc2-scale, --p-init, --i-init,
+--out-min-voltage, --out-max-voltage. Run with --help for details.
 """
 
 import argparse
-import threading
+import os
 import time
 from collections import deque
 
@@ -106,7 +178,7 @@ import matplotlib.pyplot as plt
 import matplotlib.animation as animation
 from matplotlib.widgets import RadioButtons, TextBox, Button
 
-from pyrpl.redpitaya import RedPitaya
+from pyrpl import Pyrpl
 
 
 def parse_args():
@@ -114,7 +186,7 @@ def parse_args():
     parser.add_argument("--hostname", default="10.42.0.98", help="Red Pitaya IP address")
     parser.add_argument("--port", type=int, default=2223, help="Monitor server port (kept distinct from PyRPL's default 2222 so this runs alongside another connection)")
     parser.add_argument("--server-name", default="monitor_server_gui", help="Monitor server binary/process name on the board (kept distinct so this doesn't kill another script's server)")
-    parser.add_argument("--window", type=float, default=15.0, help="Total seconds of history shown in the plot (rolling -- older data scrolls off, doesn't keep expanding)")
+    parser.add_argument("--sweep-window", type=float, default=20.0, help="Seconds per sweep: the x-axis is fixed at [0, this], and each time it fills, the just-completed sweep freezes as a faded ghost while a new one draws on top -- like a strip-chart recorder, not a scrolling window")
     parser.add_argument("--interval", type=float, default=20, help="Poll interval in milliseconds")
     parser.add_argument("--decimation", type=int, default=64, help="Scope decimation (8ns * decimation per sample; 64 = 1.9 MS/s, ~8ms per acquisition buffer)")
     parser.add_argument("--adc1-scale", type=float, default=20.0, help="V per normalized unit for IN1 (20.0=HV jumper, 1.0=LV jumper)")
@@ -129,30 +201,45 @@ def parse_args():
 def main():
     args = parse_args()
 
+    # A fresh, uniquely-named config file every run (never reused), holding
+    # only `modules: []` -- this is what lets us use the full Pyrpl class
+    # (see docstring for why bare RedPitaya doesn't work) without also
+    # building NetworkAnalyzer/Lockbox/etc, one of which crashes with a
+    # ZeroDivisionError on this board's bitstream. Using a fresh name each
+    # run means no PID state (input/output_direct/p/i) from a previous
+    # session can ever get auto-restored and silently re-armed on connect
+    # -- Engage always starts from a clean, explicit, disengaged state.
+    config_dir = os.path.expanduser("~/pyrpl_user_dir/config")
+    os.makedirs(config_dir, exist_ok=True)
+    config_name = f"monitor_gui_{os.getpid()}"
+    with open(os.path.join(config_dir, config_name + ".yml"), "w") as f:
+        f.write("pyrpl:\n  gui: false\n  modules: []\n")
+
     print(f"Connecting to Red Pitaya at {args.hostname} (own monitor server on port {args.port})...")
-    rp = RedPitaya(
+    p = Pyrpl(
+        config=config_name,
         hostname=args.hostname,
-        config=None,
         gui=False,
         reloadfpga=False,
         reloadserver=False,
         port=args.port,
         monitor_server_name=args.server_name,
     )
+    rp = p.rp
     rp.scope.decimation = args.decimation
     pid = rp.pid0
+    # One acquisition takes data_length*decimation/125e6 seconds; wait this
+    # long (with margin) after re-arming before trusting the buffer is
+    # fresh. See docstring for why re-arming is needed at all now.
+    acquisition_s = rp.scope.data_length * args.decimation / 125e6
+    rearm_wait_s = acquisition_s * 1.25
     print(f"Connected. scope.decimation={rp.scope.decimation}. Close the plot window or Ctrl+C to stop.")
-    print("NOTE: OUT1/OUT2 readback is unverified on this board (see script docstring) -- IN1/IN2 are the trustworthy traces.")
     print("NOTE: clicking 'Engage PID' drives real DAC output voltage immediately.")
 
-    in_channels = {
-        "IN1": (args.adc1_scale, "tab:blue", lambda: rp.scope._rawdata_ch1),
-        "IN2": (args.adc2_scale, "tab:orange", lambda: rp.scope._rawdata_ch2),
+    pairs = {
+        "IN1": {"in": "in1", "out": "out1", "scale": args.adc1_scale, "color": "tab:blue"},
+        "IN2": {"in": "in2", "out": "out2", "scale": args.adc2_scale, "color": "tab:orange"},
     }
-    out_channels = [
-        ("OUT1 (unverified)", "tab:green", lambda: rp.sampler.out1),
-        ("OUT2 (unverified)", "tab:red", lambda: rp.sampler.out2),
-    ]
 
     rms_presets = {
         "short: PID calibration": 0.025,
@@ -160,87 +247,89 @@ def main():
     }
     rms_state = {"window_s": rms_presets["short: PID calibration"]}
 
-    maxlen = int(max(args.window * 1000 / args.interval, 100) * 3)
+    maxlen = int(max(args.sweep_window * 1000 / args.interval, 100) * 2)
     t_buf = deque(maxlen=maxlen)
-    mean_bufs = {name: deque(maxlen=maxlen) for name in in_channels}
-    rms_bufs = {name: deque(maxlen=maxlen) for name in in_channels}
-    out_bufs = {name: deque(maxlen=maxlen) for name, _, _ in out_channels}
+    sel_mean_buf = deque(maxlen=maxlen)
+    sel_rms_buf = deque(maxlen=maxlen)
+    out_mean_buf = deque(maxlen=maxlen)
 
     selected = {"ch": "IN1"}
+    t0 = time.time()
     t_apply0 = {"t": 0.0}
     pid_state = {"engaged": False, "channel": None}
     # Cache of what we last WROTE to pid0 -- never read pid.* back after
     # writing (see on_engage_toggle for why: some registers hang on read).
     pid_cache = {"p": 0.0, "i": 0.0, "setpoint": 0.0}
-    # Handoff between the button callback (main thread) and the background
-    # thread that does the actual pid.* writes, which can hang. Only the
-    # main thread reads/clears "kind"; only the background thread's done()
-    # sets "pending"/"success"/"error" -- simple enough to be GIL-safe.
-    pid_op = {"pending": False, "kind": None, "success": None, "error": None}
+    # Numerical ghost-vs-live RMS comparison -- ghost_rms_mean is the
+    # average of the just-completed sweep's RMS trace, set whenever a
+    # sweep is archived; compared each frame against the current sweep's
+    # average-so-far to show a live "is this actually better" number.
+    comparison = {"ghost_rms_mean": None}
 
-    fig = plt.figure(figsize=(11, 12))
+    fig = plt.figure(figsize=(11, 11))
     fig.canvas.manager.set_window_title("Red Pitaya IO Monitor")
-    gs = fig.add_gridspec(4, 1, left=0.16, right=0.97, top=0.93, bottom=0.06, hspace=0.45)
+    gs = fig.add_gridspec(3, 1, left=0.16, right=0.97, top=0.93, bottom=0.06, hspace=0.45)
     ax_sel = fig.add_subplot(gs[0])
-    ax_rms1 = fig.add_subplot(gs[1], sharex=ax_sel)
-    ax_rms2 = fig.add_subplot(gs[2], sharex=ax_sel)
-    ax_out = fig.add_subplot(gs[3])
+    ax_rms = fig.add_subplot(gs[1], sharex=ax_sel)
+    ax_out = fig.add_subplot(gs[2], sharex=ax_sel)
 
     (line_sel_ghost,) = ax_sel.plot([], [], color="tab:blue", lw=1.2, alpha=0.35)
     (line_sel,) = ax_sel.plot([], [], color="tab:blue", lw=1.2)
-    ax_sel.set_ylabel("Selected channel (V)")
     ax_sel.grid(True, alpha=0.3)
     ax_sel.axvline(0, color="0.5", lw=0.8, ls="--")
 
-    (line_rms1_ghost,) = ax_rms1.plot([], [], color="tab:blue", lw=1.0, alpha=0.35)
-    (line_rms1,) = ax_rms1.plot([], [], color="tab:blue", lw=1.0)
-    ax_rms1.set_ylabel("IN1 RMS (V)")
-    ax_rms1.grid(True, alpha=0.3)
-    ax_rms1.axvline(0, color="0.5", lw=0.8, ls="--")
-    ax_rms1.set_xlabel("Time since last Engage/Apply (s)")
+    (line_rms_ghost,) = ax_rms.plot([], [], color="tab:blue", lw=1.0, alpha=0.35)
+    (line_rms,) = ax_rms.plot([], [], color="tab:blue", lw=1.0)
+    ax_rms.grid(True, alpha=0.3)
+    ax_rms.axvline(0, color="0.5", lw=0.8, ls="--")
+    rms_compare_text = ax_rms.text(
+        0.99, 0.95, "", transform=ax_rms.transAxes, ha="right", va="top",
+        fontsize=9, family="monospace",
+    )
 
-    (line_rms2_ghost,) = ax_rms2.plot([], [], color="tab:orange", lw=1.0, alpha=0.35)
-    (line_rms2,) = ax_rms2.plot([], [], color="tab:orange", lw=1.0)
-    ax_rms2.set_ylabel("IN2 RMS (V)")
-    ax_rms2.grid(True, alpha=0.3)
-    ax_rms2.axvline(0, color="0.5", lw=0.8, ls="--")
-    ax_rms2.set_xlabel("Time since last Engage/Apply (s)")
-
-    rms_axes = {"IN1": ax_rms1, "IN2": ax_rms2}
-    rms_live_lines = {"IN1": line_rms1, "IN2": line_rms2}
-    rms_ghost_lines = {"IN1": line_rms1_ghost, "IN2": line_rms2_ghost}
-    rms_pos_full = gs[1:3, 0].get_position(fig).frozen()
-
-    out_lines = {}
-    for name, color, _ in out_channels:
-        (line,) = ax_out.plot([], [], label=name, color=color, lw=1.0)
-        out_lines[name] = line
-    ax_out.set_ylabel("Output (V, unverified)")
-    ax_out.set_xlabel("Time (s)")
+    (line_out_ghost,) = ax_out.plot([], [], color="tab:green", lw=1.2, alpha=0.35)
+    (line_out,) = ax_out.plot([], [], color="tab:green", lw=1.2)
     ax_out.grid(True, alpha=0.3)
-    ax_out.legend(loc="upper right", fontsize=8)
+    ax_out.axvline(0, color="0.5", lw=0.8, ls="--")
+    ax_out.set_xlabel("Time within current sweep (s) -- wraps every --sweep-window seconds")
 
     # -- Channel selector --------------------------------------------------
     rax = fig.add_axes([0.005, 0.86, 0.11, 0.09])
     rax.set_title("Channel", fontsize=9, fontweight="bold")
-    radio = RadioButtons(rax, list(in_channels.keys()))
+    radio = RadioButtons(rax, list(pairs.keys()))
+
+    def route_scope(ch):
+        pair = pairs[ch]
+        rp.scope.input1 = pair["in"]
+        rp.scope.input2 = pair["out"]
 
     def on_select(label):
         selected["ch"] = label
+        pair = pairs[label]
+        route_scope(label)
         ax_sel.set_ylabel(f"{label} (V)")
-        for name, ax in rms_axes.items():
-            if name == label:
-                ax.set_visible(True)
-                ax.set_position(rms_pos_full)
-            else:
-                ax.set_visible(False)
+        ax_rms.set_ylabel(f"{label} RMS (V)")
+        ax_out.set_ylabel(f"{pair['out'].upper()} (V)")
+        for line in (line_sel, line_sel_ghost):
+            line.set_color(pair["color"])
+        for line in (line_rms, line_rms_ghost):
+            line.set_color(pair["color"])
+        # Channel switch invalidates all buffered history (it belongs to
+        # the other pair's signals) -- clear outright, no ghost, since
+        # comparing IN1 against IN2 on one axis isn't meaningful.
+        t_buf.clear()
+        sel_mean_buf.clear()
+        sel_rms_buf.clear()
+        out_mean_buf.clear()
         line_sel_ghost.set_data([], [])
-        for gline in rms_ghost_lines.values():
-            gline.set_data([], [])
+        line_rms_ghost.set_data([], [])
+        line_out_ghost.set_data([], [])
+        comparison["ghost_rms_mean"] = None
+        rms_compare_text.set_text("")
+        t_apply0["t"] = time.time() - t0
         fig.canvas.draw_idle()
 
     radio.on_clicked(on_select)
-    on_select(selected["ch"])
 
     # -- RMS window selector -------------------------------------------------
     rax_rms = fig.add_axes([0.005, 0.63, 0.14, 0.12])
@@ -285,12 +374,7 @@ def main():
     def update_pid_status():
         state = "ENGAGED" if pid_state["engaged"] else "disengaged"
         ch_str = pid_state["channel"] or "-"
-        busy_line = (
-            f"[{pid_op['kind']} in progress -- board may\n be slow/unresponsive]\n"
-            if pid_op["pending"] else ""
-        )
         pid_status_text.set_text(
-            busy_line +
             f"PID: {state} (ch={ch_str})\n"
             f"p={pid_cache['p']:.4g}   i={pid_cache['i']:.4g} Hz\n"
             f"setpoint={pid_cache['setpoint']:.4f} (native)\n"
@@ -301,131 +385,78 @@ def main():
         )
 
     def do_snapshot_and_reset():
-        """Freeze the current selected-channel/RMS trace as a ghost, then
-        restart the live trace's clock at 0 so the next segment can be
-        compared against it on the same relative time axis."""
+        """Freeze the just-completed sweep as a faded ghost (drawn on the
+        SAME fixed [0, sweep_window] x-axis, not shifted), then start a
+        fresh sweep at x=0 -- strip-chart style, not a scrolling window."""
         if not t_buf:
             return
-        ch = selected["ch"]
         t_click = t_buf[-1]
-        origin = t_click - args.window / 2.0
-        gt, gsel, grms = [], [], []
-        for ti, mv, rv in zip(t_buf, mean_bufs[ch], rms_bufs[ch]):
+        origin = t_apply0["t"]  # start of the sweep that's ending now
+        gt, gsel, grms, gout = [], [], [], []
+        for ti, mv, rv, ov in zip(t_buf, sel_mean_buf, sel_rms_buf, out_mean_buf):
             if ti >= origin:
-                gt.append(ti - t_click)
+                gt.append(ti - origin)
                 gsel.append(mv)
                 grms.append(rv)
+                gout.append(ov)
         line_sel_ghost.set_data(gt, gsel)
-        for name, gline in rms_ghost_lines.items():
-            gline.set_data(gt if name == ch else [], grms if name == ch else [])
+        line_rms_ghost.set_data(gt, grms)
+        line_out_ghost.set_data(gt, gout)
+        comparison["ghost_rms_mean"] = float(np.mean(grms)) if grms else None
         t_apply0["t"] = t_click
 
-    def _run_pid_op(kind, work_fn):
-        """Run work_fn() (pure pid.* writes, no matplotlib/Qt calls) on a
-        background thread so a hung register access can't freeze the GUI.
-        Completion is picked up by update() polling pid_op each frame."""
-        pid_op.update(pending=True, kind=kind, success=None, error=None)
-
-        def worker():
-            try:
-                work_fn()
-                pid_op.update(pending=False, success=True, error=None)
-            except Exception as e:
-                pid_op.update(pending=False, success=False, error=repr(e))
-
-        threading.Thread(target=worker, daemon=True).start()
-
     def on_engage_toggle(event):
-        if pid_op["pending"]:
-            return  # a previous click is still in flight -- ignore
         ch = selected["ch"]
+        pair = pairs[ch]
         if not pid_state["engaged"]:
-            scale = in_channels[ch][0]
-            pid_input = "in1" if ch == "IN1" else "in2"
-            pid_output = "out1" if ch == "IN1" else "out2"
-            current_native = (mean_bufs[ch][-1] / scale) if mean_bufs[ch] else 0.0
+            current_native = (sel_mean_buf[-1] / pair["scale"]) if sel_mean_buf else 0.0
             p_val = _parse_float(box_p.text, 0.0)
             i_val = _parse_float(box_i.text, 0.0)
 
             do_snapshot_and_reset()
+
+            # Write-only: never read a pid.* attribute back afterwards
+            # (individual registers here hang indefinitely on read, even
+            # though writing the same attribute is instant -- see
+            # docstring). Synchronous, single connection, no threading --
+            # also explained in the docstring.
+            pid.input = pair["in"]
+            pid.output_direct = pair["out"]
+            pid.setpoint = current_native
+            pid.min_voltage = args.out_min_voltage
+            pid.max_voltage = args.out_max_voltage
+            pid.p = p_val
+            pid.i = i_val
+            pid.ival = 0.0
+
             pid_cache.update(p=p_val, i=i_val, setpoint=current_native)
+            pid_state["engaged"] = True
             pid_state["channel"] = ch
-            btn_engage.label.set_text("Engaging...")
-
-            def work():
-                # Write-only: never read a pid.* attribute back. Live
-                # debugging found individual registers here (pid.i,
-                # pid.max_voltage) hang indefinitely on read even though
-                # writing the same attribute is instant -- same "certain
-                # registers are flaky" pattern as Scope/Sampler elsewhere
-                # in this script, just different registers.
-                pid.input = pid_input
-                pid.output_direct = pid_output
-                pid.setpoint = current_native
-                pid.min_voltage = args.out_min_voltage
-                pid.max_voltage = args.out_max_voltage
-                pid.p = p_val
-                pid.i = i_val
-                pid.ival = 0.0
-
-            _run_pid_op("engage", work)
+            btn_engage.label.set_text("Disengage PID")
         else:
             do_snapshot_and_reset()
+            pid.output_direct = "off"
+            pid.p = 0.0
+            pid.i = 0.0
             pid_cache.update(p=0.0, i=0.0)
-            btn_engage.label.set_text("Disengaging...")
-
-            def work():
-                pid.output_direct = "off"
-                pid.p = 0.0
-                pid.i = 0.0
-
-            _run_pid_op("disengage", work)
+            pid_state["engaged"] = False
+            btn_engage.label.set_text("Engage PID")
         update_pid_status()
         fig.canvas.draw_idle()
 
     def on_apply_clicked(event):
-        if pid_op["pending"]:
-            return
         do_snapshot_and_reset()
         p_val = _parse_float(box_p.text, pid_cache["p"])
         i_val = _parse_float(box_i.text, pid_cache["i"])
+        pid.p = p_val
+        pid.i = i_val
         pid_cache.update(p=p_val, i=i_val)
-
-        def work():
-            pid.p = p_val
-            pid.i = i_val
-
-        _run_pid_op("apply", work)
         update_pid_status()
         fig.canvas.draw_idle()
 
-    def poll_pid_op():
-        """Called every frame from update(); picks up completion of a
-        background pid_op and reflects it in the button/status text."""
-        if pid_op["pending"] or pid_op["kind"] is None:
-            return
-        kind, success, error = pid_op["kind"], pid_op["success"], pid_op["error"]
-        pid_op.update(kind=None, success=None, error=None)
-        if kind == "engage":
-            if success:
-                pid_state["engaged"] = True
-                btn_engage.label.set_text("Disengage PID")
-            else:
-                pid_state["channel"] = None
-                btn_engage.label.set_text("Engage PID")
-                print(f"Engage failed: {error}")
-        elif kind == "disengage":
-            pid_state["engaged"] = False
-            btn_engage.label.set_text("Engage PID")
-            if not success:
-                print(f"Disengage failed: {error}")
-        elif kind == "apply":
-            if not success:
-                print(f"Apply failed: {error}")
-        update_pid_status()
-
     btn_engage.on_clicked(on_engage_toggle)
     btn_apply.on_clicked(on_apply_clicked)
+    on_select(selected["ch"])
     update_pid_status()
 
     value_text = fig.text(
@@ -436,10 +467,8 @@ def main():
     AUTOSCALE_LOOKBACK_S = 2.0
     autoscale_lookback_n = max(int(AUTOSCALE_LOOKBACK_S * 1000 / args.interval), 5)
 
-    def recent_ylim(*buffers, pad_frac=0.15, min_pad=1e-6):
-        data = []
-        for buf in buffers:
-            data.extend(list(buf)[-autoscale_lookback_n:])
+    def recent_ylim(buf, pad_frac=0.15, min_pad=1e-6):
+        data = list(buf)[-autoscale_lookback_n:]
         if not data:
             return None
         lo, hi = min(data), max(data)
@@ -459,88 +488,91 @@ def main():
                 ys.append(v)
         return xs, ys
 
-    t0 = time.time()
-
     def poll_and_read():
         t = time.time() - t0
-        means = {}
-        for name, (scale, _, reader) in in_channels.items():
-            raw = reader()
-            means[name] = raw.mean() / 2 ** 13 * scale
-        outs = {name: reader() for name, _, reader in out_channels}
+        pair = pairs[selected["ch"]]
+        # Re-arm the scope and wait out one acquisition before trusting
+        # the buffer -- see docstring. ch1/ch2 share one trigger, so this
+        # only needs to happen once per poll.
+        rp.scope._start_acquisition()
+        time.sleep(rearm_wait_s)
+        raw_in = rp.scope._rawdata_ch1
+        raw_out = rp.scope._rawdata_ch2
+        sel_mean = raw_in.mean() / 2 ** 13 * pair["scale"]
+        out_mean = raw_out.mean() / 2 ** 13  # DAC output: native +-1V, no ADC jumper scaling
 
         t_buf.append(t)
-        for name in in_channels:
-            mean_bufs[name].append(means[name])
-        for name, _, _ in out_channels:
-            out_bufs[name].append(outs[name])
+        sel_mean_buf.append(sel_mean)
+        out_mean_buf.append(out_mean)
 
         rms_window_n = max(int(rms_state["window_s"] * 1000 / args.interval), 2)
-        rmss = {}
-        for name in in_channels:
-            recent = list(mean_bufs[name])[-rms_window_n:]
-            rmss[name] = float(np.std(recent)) if len(recent) > 1 else 0.0
-            rms_bufs[name].append(rmss[name])
-        return t, means, rmss, outs
+        recent = list(sel_mean_buf)[-rms_window_n:]
+        sel_rms = float(np.std(recent)) if len(recent) > 1 else 0.0
+        sel_rms_buf.append(sel_rms)
+        return t, sel_mean, sel_rms, out_mean
 
     def update(_frame):
-        t, means, rmss, outs = poll_and_read()
-        poll_pid_op()
-
+        t, sel_mean, sel_rms, out_mean = poll_and_read()
         ch = selected["ch"]
-        sel_x, sel_y = live_xy(mean_bufs[ch])
-        line_sel.set_data(sel_x, sel_y)
-        for name in in_channels:
-            rx, ry = live_xy(rms_bufs[name])
-            rms_live_lines[name].set_data(rx, ry)
-        for name, _, _ in out_channels:
-            out_lines[name].set_data(t_buf, out_bufs[name])
+        pair = pairs[ch]
 
-        # Rolling window of fixed total width args.window: the ghost
-        # (negative x) and live trace (positive x) initially share it
-        # 50/50 around x=0 (the last Engage/Apply); once the live trace
-        # runs past its half, the whole window slides forward with it
-        # instead of continuing to grow (that growth was the previous
-        # bug -- data kept getting visually "compressed" as the axis
-        # kept stretching wider forever).
-        rel_now = t - t_apply0["t"]
-        half = args.window / 2.0
-        x_max = max(rel_now, half)
-        x_min = x_max - args.window
-        for ax in (ax_sel, ax_rms1, ax_rms2):
-            ax.set_xlim(x_min, x_max)
-        t_min = max(0.0, t - args.window)
-        ax_out.set_xlim(t_min, max(t, args.window))
+        # Strip-chart style: fixed [0, sweep_window] x-axis, never
+        # scrolling. Once a sweep fills the box, archive it as the ghost
+        # and start the next sweep at x=0 on top of it -- same mechanism
+        # Engage/Apply/channel-switch use to trigger an immediate reset,
+        # just fired automatically by elapsed time here instead of a
+        # button click.
+        if t - t_apply0["t"] >= args.sweep_window:
+            do_snapshot_and_reset()
 
-        ylim = recent_ylim(mean_bufs[ch])
+        sx, sy = live_xy(sel_mean_buf)
+        line_sel.set_data(sx, sy)
+        rx, ry = live_xy(sel_rms_buf)
+        line_rms.set_data(rx, ry)
+        ox, oy = live_xy(out_mean_buf)
+        line_out.set_data(ox, oy)
+
+        for ax in (ax_sel, ax_rms, ax_out):
+            ax.set_xlim(0, args.sweep_window)
+
+        ylim = recent_ylim(sel_mean_buf)
         if ylim:
             ax_sel.set_ylim(*ylim)
-
-        for name, ax in rms_axes.items():
-            if ax.get_visible():
-                ylim = recent_ylim(rms_bufs[name])
-                if ylim:
-                    ax.set_ylim(*ylim)
-
-        ylim = recent_ylim(*(out_bufs[name] for name, _, _ in out_channels))
+        ylim = recent_ylim(sel_rms_buf)
+        if ylim:
+            ax_rms.set_ylim(*ylim)
+        ylim = recent_ylim(out_mean_buf)
         if ylim:
             ax_out.set_ylim(*ylim)
 
-        # RMS and OUT1/OUT2 are frequently near/at zero, where fixed-point
-        # notation just prints "0.0000" with no information; scientific
-        # notation keeps the actual magnitude visible. The selected
-        # channel's own voltage is normal-scale, so it stays fixed-point.
-        out_text = "  ".join(f"{name}: {outs[name]:+.3e} V" for name, _, _ in out_channels)
+        # RMS is frequently near/at zero, where fixed-point notation just
+        # prints "0.0000" with no information; scientific notation keeps
+        # the actual magnitude visible. The selected input/output values
+        # are normal-scale, so they stay fixed-point.
         value_text.set_text(
-            f"{ch}: {means[ch]:+.4f} V (RMS {rmss[ch]:.3e} V, window={rms_state['window_s']*1000:.0f} ms)   "
-            f"IN1 RMS: {rmss['IN1']:.3e} V   IN2 RMS: {rmss['IN2']:.3e} V   "
-            f"{out_text}"
+            f"{ch}: {sel_mean:+.4f} V (RMS {sel_rms:.3e} V, window={rms_state['window_s']*1000:.0f} ms)   "
+            f"{pair['out'].upper()}: {out_mean:+.4f} V"
         )
 
-        return (
-            [line_sel_ghost, line_sel, line_rms1_ghost, line_rms1, line_rms2_ghost, line_rms2]
-            + list(out_lines.values()) + [value_text]
-        )
+        # Numerical ghost-vs-live comparison: average RMS of the previous
+        # full sweep vs. average RMS of the current sweep so far. Negative
+        # % = current sweep is quieter (PID is helping); positive = worse.
+        ghost_mean = comparison["ghost_rms_mean"]
+        if ghost_mean is not None and ry:
+            live_mean = float(np.mean(ry))
+            pct = (live_mean - ghost_mean) / ghost_mean * 100.0 if ghost_mean != 0 else float("nan")
+            color = "tab:green" if pct < -1 else "tab:red" if pct > 1 else "0.3"
+            rms_compare_text.set_text(
+                f"ghost avg: {ghost_mean:.3e} V\nlive avg:  {live_mean:.3e} V\nΔ {pct:+.1f}%"
+            )
+            rms_compare_text.set_color(color)
+        else:
+            rms_compare_text.set_text("")
+
+        return [
+            line_sel_ghost, line_sel, line_rms_ghost, line_rms, line_out_ghost, line_out,
+            value_text, rms_compare_text,
+        ]
 
     ani = animation.FuncAnimation(
         fig, update, interval=args.interval, blit=False, cache_frame_data=False,
