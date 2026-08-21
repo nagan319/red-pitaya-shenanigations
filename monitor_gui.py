@@ -64,6 +64,73 @@ fields to the already-armed loop without resetting the lock). Both
 actions drive REAL DAC output voltage the moment you click Engage --
 treat it like you would pid_lock.py.
 
+"Start Auto-tune" runs a twiddle (coordinate-ascent hill-climbing) search
+over P and I instead of a manual grid: from the current gains, it tries
++step on one parameter, keeps the change if the measured cost (stddev of
+the selected input over a short post-change window) improved, otherwise
+tries -step, otherwise reverts and shrinks that parameter's step size --
+then moves to the next parameter. Step sizes grow 1.1x on a win and
+shrink 0.9x on two losses, so it self-adapts instead of needing a fixed
+grid resolution. Each trial writes the new gains (and resets pid.ival to
+0 so a previous trial's residual integrator state doesn't bias the next
+one's measurement), waits --twiddle-settle seconds for the transient to
+die out, then averages --twiddle-measure seconds of live samples into
+one cost number -- both async, spread across normal animation frames
+rather than blocking sleeps, so the plots keep updating live throughout
+a run. It stops when the total step size shrinks under 1% of where it
+started (converged) or --twiddle-max-sweeps is reached (one sweep = one
+attempt at both P and I), and always leaves the loop at whatever the
+best gains found so far were, whether it converges, hits the sweep cap,
+or is stopped manually mid-run by clicking the button again. Trial
+history (last few accept/reject decisions) prints in the small status
+box under the button so you don't have to watch the live traces by eye
+to know whether it's working. Proposed gains are clamped to
+[-p-max, +p-max] / [-i-max, +i-max] -- symmetric, not [0, max], because
+an inverting actuator needs a NEGATIVE gain to be corrective (measured
+directly on this board: forcing OUT1 up moved IN1 down), and there's no
+way to know a given setup's polarity in advance, so twiddle has to be
+free to walk into negative territory as readily as positive. Since the
+actual DAC output is separately clamped to
+[--out-min-voltage, --out-max-voltage] regardless of gain,
+a runaway proposal can misbehave (oscillate) but can't drive the output
+outside the range you already consider safe for manual tuning. Like
+Engage/Apply, starting or stopping a run snapshots the current sweep as
+a ghost first, so the plot brackets the whole search for an at-a-glance
+before/after. If the PID isn't engaged yet when you click Start, it's
+engaged first (same as clicking Engage PID) using whatever's currently
+in the P/I fields as the starting point. While a run is active, the
+Engage/Apply/channel controls are disabled (clicks are ignored) since
+they'd otherwise fight the search over the same registers.
+
+A 4th plot below the strip-chart panels shows whether tuning is actually
+converging, without having to eyeball jittery live traces. While a run
+is active it's ALSO a fixed-window strip-chart, same mechanism as the
+three panels above it, just laid out by sweep number (x-axis fixed at
+[0, --twiddle-max-sweeps]) instead of elapsed time: ONE point per
+completed sweep (not per trial -- a sweep tries both P and I, each
+possibly needing a plus AND a minus attempt, so plotting every trial at
+its sweep's x stacked several points on top of each other), gray for
+that sweep's last raw measurement and purple for the running average of
+EVERY trial measured so far this lap (baseline plus every plus/minus
+attempt, accepted or not) -- deliberately a running average rather than
+a running best/minimum: best-so-far is monotonic by construction and can
+get anchored on one lucky low-noise measurement early in a run, making a
+search that's actually stalled still look like it's winning, whereas the
+average reflects what's actually been measured, so a flat or rising
+purple line is an honest "this isn't helping" signal. If a single run's
+sweep count would
+outgrow that window, or when a NEW auto-tune run starts, the
+just-completed lap freezes as a faded ghost on the same x-range while
+the next lap draws live on top -- so starting another Auto-tune run
+after tweaking something lets you compare this run's convergence
+against the previous one's, the same way Engage/Apply let you compare
+sweeps on the panels above. The rest of the time -- including right
+after a run stops, before the next one begins -- the panel is repurposed
+to show a zoomed-in trailing window of the last 25 poll cycles' RMS for
+the selected channel instead (ghost hidden meanwhile, since the axis no
+longer means the same thing), since the ghost/live sweep view above is
+too zoomed-out to answer "how jittery is it *right now*" at a glance.
+
 The input/RMS/output panels display as a fixed-width sweep, like a
 strip-chart recorder, not a scrolling window: the x-axis is always
 [0, --sweep-window] seconds, and once a sweep fills that box, it freezes
@@ -163,7 +230,8 @@ Run with (from repo root):
 
 Optional flags: --hostname, --port, --sweep-window, --interval,
 --decimation, --adc1-scale, --adc2-scale, --p-init, --i-init,
---out-min-voltage, --out-max-voltage. Run with --help for details.
+--out-min-voltage, --out-max-voltage, --p-max, --i-max, --twiddle-settle,
+--twiddle-measure, --twiddle-max-sweeps. Run with --help for details.
 """
 
 import argparse
@@ -195,6 +263,11 @@ def parse_args():
     parser.add_argument("--i-init", type=float, default=20.0, help="Initial I gain (Hz, unity-gain frequency) shown in the PID panel")
     parser.add_argument("--out-min-voltage", type=float, default=0.0, help="PID output clamp minimum (V)")
     parser.add_argument("--out-max-voltage", type=float, default=0.8, help="PID output clamp maximum (V) -- matches the ~0.8V practical DAC ceiling noted in CLAUDE.md")
+    parser.add_argument("--p-max", type=float, default=50.0, help="Symmetric clamp on P gain during auto-tune -- twiddle never proposes outside [-p-max, +p-max] (an inverting actuator needs negative gain to be corrective, so this isn't a [0, max] clamp)")
+    parser.add_argument("--i-max", type=float, default=2000.0, help="Symmetric clamp on I gain (Hz) during auto-tune -- [-i-max, +i-max]")
+    parser.add_argument("--twiddle-settle", type=float, default=0.4, help="Seconds auto-tune waits after changing gains, before it starts measuring (let the transient die out)")
+    parser.add_argument("--twiddle-measure", type=float, default=0.6, help="Seconds of live samples auto-tune averages into one cost measurement per trial")
+    parser.add_argument("--twiddle-max-sweeps", type=int, default=25, help="Hard cap on auto-tune sweeps (one sweep = try both P and I) regardless of convergence")
     return parser.parse_args()
 
 
@@ -266,12 +339,67 @@ def main():
     # average-so-far to show a live "is this actually better" number.
     comparison = {"ghost_rms_mean": None}
 
-    fig = plt.figure(figsize=(11, 11))
+    # Twiddle (coordinate-ascent) auto-tuner state -- see docstring. Steps
+    # get a nonzero floor so tuning still works starting from p=0 or i=0.
+    twiddle = {
+        "active": False,
+        "best_params": [args.p_init, args.i_init],
+        "steps": [max(abs(args.p_init), 0.01) * 0.5, max(abs(args.i_init), 0.5) * 0.5],
+        "step0_sum": 0.0,
+        "names": ["P", "I"],
+        "best_cost": None,
+        "idx": 0,
+        "stage": "baseline",  # baseline -> plus -> minus -> (advance to next idx)
+        "sweeps": 0,
+        "wait_until": None,
+        "measure_until": None,
+        "measure_samples": [],
+        "log": [],
+        # One point per completed sweep for the CURRENT lap of the 4th
+        # panel's strip-chart (index 0 = baseline, index N = end of sweep
+        # N) -- NOT one point per trial, since a sweep has 2-4 trials
+        # (P then I, each possibly needing a plus AND a minus attempt) and
+        # plotting every trial at the sweep's x stacked several points on
+        # top of each other. sweep_costs is that sweep's last raw
+        # measurement (noisy); sweep_avg is the running average of EVERY
+        # trial's cost measured so far this lap (not just one per sweep --
+        # see cost_sum/cost_n below), sampled at each sweep boundary for
+        # plotting. Deliberately NOT a running best/minimum: a best-so-far
+        # line is monotonic by construction and can get anchored on one
+        # lucky low-noise measurement early on, making a stalled search
+        # look like it's still winning -- the average instead reflects
+        # what's actually been measured, so a genuinely flat/rising
+        # average is an honest "this isn't helping" signal.
+        "sweep_costs": [],
+        "sweep_avg": [],
+        # Running sum/count behind sweep_avg, covering every trial
+        # measured this lap (baseline + every plus/minus attempt, whether
+        # accepted or not) -- reset alongside sweep_costs each lap.
+        "cost_sum": 0.0,
+        "cost_n": 0,
+        # sweep_origin: value of "sweeps" when the current lap started, so
+        # a mid-run lap can tell how far into the current lap it is; the
+        # x-axis for sweep_costs/sweep_avg is just their list index (0.. ),
+        # which is already lap-relative since twiddle_snapshot_trend clears
+        # them at the start of each lap.
+        "sweep_origin": 0,
+        # Ghost of the previous lap (faded), stored separately from the
+        # live Line2D artists so it survives the panel being repurposed
+        # for the idle last-N-cycles RMS view between tuning runs.
+        "ghost_sweeps": [],
+        "ghost_costs": [],
+        "ghost_avg": [],
+    }
+
+    fig = plt.figure(figsize=(11, 13.5))
     fig.canvas.manager.set_window_title("Red Pitaya IO Monitor")
-    gs = fig.add_gridspec(3, 1, left=0.22, right=0.97, top=0.93, bottom=0.06, hspace=0.45)
+    gs = fig.add_gridspec(4, 1, left=0.22, right=0.97, top=0.95, bottom=0.045, hspace=0.55)
     ax_sel = fig.add_subplot(gs[0])
     ax_rms = fig.add_subplot(gs[1], sharex=ax_sel)
     ax_out = fig.add_subplot(gs[2], sharex=ax_sel)
+    # Not sharex'd with the above -- its x-axis is trial number (while
+    # tuning) or "cycles ago" (while idle), not seconds within a sweep.
+    ax_trend = fig.add_subplot(gs[3])
 
     (line_sel_ghost,) = ax_sel.plot([], [], color="tab:blue", lw=1.2, alpha=0.35)
     (line_sel,) = ax_sel.plot([], [], color="tab:blue", lw=1.2)
@@ -293,6 +421,17 @@ def main():
     ax_out.axvline(0, color="0.5", lw=0.8, ls="--")
     ax_out.set_xlabel("Time within current sweep (s) -- wraps every --sweep-window seconds")
 
+    # 4th panel: while auto-tune is running, shows the trial-by-trial cost
+    # history for THIS run (raw measurement + running best-so-far); the
+    # rest of the time it shows a zoomed-in trailing window of the last 25
+    # poll cycles' RMS, since the ghost/live sweep view above is too
+    # zoomed-out to answer "how jittery is it *right now*" at a glance.
+    (line_trend_ghost_raw,) = ax_trend.plot([], [], color="0.4", lw=1.0, alpha=0.25, marker=".", markersize=4)
+    (line_trend_ghost_best,) = ax_trend.plot([], [], color="tab:purple", lw=1.6, alpha=0.3)
+    (line_trend_raw,) = ax_trend.plot([], [], color="0.4", lw=1.0, alpha=0.6, marker=".", markersize=4)
+    (line_trend_best,) = ax_trend.plot([], [], color="tab:purple", lw=1.6)
+    ax_trend.grid(True, alpha=0.3)
+
     # -- Channel selector --------------------------------------------------
     rax = fig.add_axes([0.005, 0.86, 0.11, 0.09])
     rax.set_title("Channel", fontsize=9, fontweight="bold")
@@ -304,6 +443,8 @@ def main():
         rp.scope.input2 = pair["out"]
 
     def on_select(label):
+        if twiddle["active"]:
+            return
         selected["ch"] = label
         pair = pairs[label]
         route_scope(label)
@@ -371,6 +512,9 @@ def main():
         except ValueError:
             return fallback
 
+    def clamp(x, lo, hi):
+        return max(lo, min(hi, x))
+
     def update_pid_status():
         state = "ENGAGED" if pid_state["engaged"] else "disengaged"
         ch_str = pid_state["channel"] or "-"
@@ -406,6 +550,8 @@ def main():
         t_apply0["t"] = t_click
 
     def on_engage_toggle(event):
+        if twiddle["active"]:
+            return
         ch = selected["ch"]
         pair = pairs[ch]
         if not pid_state["engaged"]:
@@ -445,6 +591,8 @@ def main():
         fig.canvas.draw_idle()
 
     def on_apply_clicked(event):
+        if twiddle["active"]:
+            return
         do_snapshot_and_reset()
         p_val = _parse_float(box_p.text, pid_cache["p"])
         i_val = _parse_float(box_i.text, pid_cache["i"])
@@ -456,8 +604,205 @@ def main():
 
     btn_engage.on_clicked(on_engage_toggle)
     btn_apply.on_clicked(on_apply_clicked)
+
+    # -- Auto-tune (twiddle) ----------------------------------------------
+    fig.text(0.01, 0.19, "Auto-tune (twiddle)", fontsize=9, fontweight="bold")
+
+    ax_twiddle = fig.add_axes([0.01, 0.14, 0.13, 0.04])
+    btn_twiddle = Button(ax_twiddle, "Start Auto-tune")
+
+    twiddle_status_text = fig.text(
+        0.01, 0.10, "", fontsize=6.8, va="top", family="monospace",
+    )
+
+    def twiddle_apply(p, i):
+        # Write-only, same rationale as the manual PID panel (see
+        # docstring): never read pid.* back. Also reset the integrator so
+        # a previous trial's residual state doesn't bias this one's
+        # measurement.
+        pid.p = p
+        pid.i = i
+        pid.ival = 0.0
+        pid_cache.update(p=p, i=i)
+        box_p.set_val(f"{p:.5g}")
+        box_i.set_val(f"{i:.5g}")
+        update_pid_status()
+
+    def twiddle_render_status():
+        if twiddle["active"]:
+            header = f"tuning: sweep {twiddle['sweeps']}/{args.twiddle_max_sweeps}\n"
+        elif twiddle["log"]:
+            header = "auto-tune idle\n"
+        else:
+            header = ""
+        twiddle_status_text.set_text(header + "\n".join(twiddle["log"][-4:]))
+
+    def twiddle_start_trial(now, p, i):
+        twiddle_apply(p, i)
+        twiddle["wait_until"] = now + args.twiddle_settle
+        twiddle["measure_until"] = None
+        twiddle["measure_samples"] = []
+
+    def twiddle_trial_params(idx, sign):
+        params = list(twiddle["best_params"])
+        pmax = args.p_max if idx == 0 else args.i_max
+        # Symmetric clamp -- an inverting actuator needs negative P/I to be
+        # corrective (measured directly: forcing OUT1 from 0.05V to 0.75V
+        # moved IN1 DOWN, not up), so twiddle must be free to walk into
+        # negative gains, not just [0, max].
+        params[idx] = clamp(params[idx] + sign * twiddle["steps"][idx], -pmax, pmax)
+        return params
+
+    def twiddle_next_trial(now):
+        idx = twiddle["idx"]
+        if twiddle["stage"] == "baseline":
+            params = list(twiddle["best_params"])
+        elif twiddle["stage"] == "plus":
+            params = twiddle_trial_params(idx, +1)
+        else:  # "minus"
+            params = twiddle_trial_params(idx, -1)
+        twiddle_start_trial(now, *params)
+
+    def twiddle_finish_if_converged(now):
+        if sum(twiddle["steps"]) < 0.01 * twiddle["step0_sum"]:
+            twiddle_stop(now, f"converged: P={twiddle['best_params'][0]:.4g} I={twiddle['best_params'][1]:.4g}")
+            return True
+        if twiddle["sweeps"] >= args.twiddle_max_sweeps:
+            twiddle_stop(now, f"max sweeps: P={twiddle['best_params'][0]:.4g} I={twiddle['best_params'][1]:.4g}")
+            return True
+        return False
+
+    def twiddle_advance(now, cost):
+        twiddle["idx"] = (twiddle["idx"] + 1) % len(twiddle["best_params"])
+        if twiddle["idx"] == 0:
+            # A sweep (both P and I attempted) just completed -- log ONE
+            # point for it: this last trial's raw cost, and the running
+            # average of every trial measured so far this lap. See the
+            # "sweep_costs"/"sweep_avg" comment at twiddle's init for why
+            # this is per-sweep, not per-trial.
+            twiddle["sweeps"] += 1
+            twiddle["sweep_costs"].append(cost)
+            twiddle["sweep_avg"].append(twiddle["cost_sum"] / twiddle["cost_n"])
+        if twiddle_finish_if_converged(now):
+            return
+        twiddle["stage"] = "plus"
+        twiddle_next_trial(now)
+
+    def twiddle_handle_result(now, cost):
+        idx = twiddle["idx"]
+        name = twiddle["names"][idx]
+        step = twiddle["steps"][idx]
+
+        twiddle["cost_sum"] += cost
+        twiddle["cost_n"] += 1
+
+        if twiddle["stage"] == "baseline":
+            twiddle["best_cost"] = cost
+            twiddle["sweep_costs"].append(cost)
+            twiddle["sweep_avg"].append(twiddle["cost_sum"] / twiddle["cost_n"])
+            twiddle["log"].append(f"baseline cost={cost:.3e}")
+            twiddle["stage"] = "plus"
+            twiddle_next_trial(now)
+            return
+
+        if twiddle["stage"] == "plus":
+            if cost < twiddle["best_cost"]:
+                twiddle["best_params"] = twiddle_trial_params(idx, +1)
+                twiddle["best_cost"] = cost
+                twiddle["steps"][idx] *= 1.1
+                twiddle["log"].append(f"{name} +{step:.4g} -> accepted, cost={cost:.3e}")
+                twiddle_advance(now, cost)
+            else:
+                twiddle["stage"] = "minus"
+                twiddle_next_trial(now)
+            return
+
+        # stage == "minus"
+        if cost < twiddle["best_cost"]:
+            twiddle["best_params"] = twiddle_trial_params(idx, -1)
+            twiddle["best_cost"] = cost
+            twiddle["steps"][idx] *= 1.1
+            twiddle["log"].append(f"{name} -{step:.4g} -> accepted, cost={cost:.3e}")
+        else:
+            twiddle["steps"][idx] *= 0.9
+            twiddle["log"].append(f"{name} +/-{step:.4g} -> no improvement, kept {twiddle['best_params'][idx]:.4g}")
+        twiddle_advance(now, cost)
+
+    def twiddle_tick(now, sample):
+        if twiddle["wait_until"] is not None and now < twiddle["wait_until"]:
+            return
+        if twiddle["measure_until"] is None:
+            twiddle["measure_until"] = now + args.twiddle_measure
+            twiddle["measure_samples"] = []
+            return
+        if now < twiddle["measure_until"]:
+            twiddle["measure_samples"].append(sample)
+            return
+        samples = twiddle["measure_samples"]
+        cost = float(np.std(samples)) if len(samples) > 1 else float("inf")
+        twiddle_handle_result(now, cost)
+
+    def twiddle_snapshot_trend():
+        """Freeze the 4th panel's current lap as a faded ghost (same
+        mechanism/intent as do_snapshot_and_reset for the strip-chart
+        panels above), then start a fresh lap at sweep 0. Called both when
+        a new auto-tune run begins (so successive runs' trends can be
+        compared) and mid-run if a single run's sweep count would exceed
+        the display window, so it laps the same way the timed panels do."""
+        if twiddle["sweep_costs"]:
+            twiddle["ghost_sweeps"] = list(range(len(twiddle["sweep_costs"])))
+            twiddle["ghost_costs"] = list(twiddle["sweep_costs"])
+            twiddle["ghost_avg"] = list(twiddle["sweep_avg"])
+        twiddle["sweep_costs"] = []
+        twiddle["sweep_avg"] = []
+        twiddle["cost_sum"] = 0.0
+        twiddle["cost_n"] = 0
+        twiddle["sweep_origin"] = twiddle["sweeps"]
+
+    def twiddle_begin(now):
+        if pid_state["engaged"]:
+            do_snapshot_and_reset()
+        else:
+            on_engage_toggle(None)  # already snapshots as part of engaging
+        twiddle["best_params"] = [pid_cache["p"], pid_cache["i"]]
+        twiddle["steps"] = [
+            max(abs(twiddle["best_params"][0]), 0.01) * 0.5,
+            max(abs(twiddle["best_params"][1]), 0.5) * 0.5,
+        ]
+        twiddle["step0_sum"] = sum(twiddle["steps"])
+        twiddle["best_cost"] = None
+        twiddle["idx"] = 0
+        twiddle["stage"] = "baseline"
+        twiddle["sweeps"] = 0
+        twiddle["log"] = []
+        twiddle_snapshot_trend()  # archive previous run's trend as ghost
+        twiddle["active"] = True
+        twiddle_next_trial(now)
+        twiddle_render_status()
+
+    def twiddle_stop(now, reason=""):
+        twiddle["active"] = False
+        twiddle_apply(*twiddle["best_params"])
+        do_snapshot_and_reset()
+        btn_twiddle.label.set_text("Start Auto-tune")
+        if reason:
+            twiddle["log"].append(reason)
+        twiddle_render_status()
+
+    def on_twiddle_toggle(event):
+        now = time.time() - t0
+        if twiddle["active"]:
+            twiddle_stop(now, "stopped by user")
+        else:
+            btn_twiddle.label.set_text("Stop Auto-tune")
+            twiddle_begin(now)
+        fig.canvas.draw_idle()
+
+    btn_twiddle.on_clicked(on_twiddle_toggle)
+
     on_select(selected["ch"])
     update_pid_status()
+    twiddle_render_status()
 
     value_text = fig.text(
         0.5, 0.985, "", ha="center", va="top",
@@ -466,9 +811,10 @@ def main():
 
     AUTOSCALE_LOOKBACK_S = 2.0
     autoscale_lookback_n = max(int(AUTOSCALE_LOOKBACK_S * 1000 / args.interval), 5)
+    TREND_RECENT_N = 25  # 4th panel's idle-mode window: last N poll cycles
+    TREND_SWEEP_WINDOW = args.twiddle_max_sweeps  # 4th panel's tuning-mode window: sweeps per lap
 
-    def recent_ylim(buf, pad_frac=0.15, min_pad=1e-6):
-        data = list(buf)[-autoscale_lookback_n:]
+    def ylim_from_values(data, pad_frac=0.15, min_pad=1e-6):
         if not data:
             return None
         lo, hi = min(data), max(data)
@@ -478,6 +824,9 @@ def main():
             pad = (hi - lo) * pad_frac
             lo, hi = lo - pad, hi + pad
         return lo, hi
+
+    def recent_ylim(buf, pad_frac=0.15, min_pad=1e-6):
+        return ylim_from_values(list(buf)[-autoscale_lookback_n:], pad_frac, min_pad)
 
     def live_xy(buf):
         origin = t_apply0["t"]
@@ -515,6 +864,15 @@ def main():
         t, sel_mean, sel_rms, out_mean = poll_and_read()
         ch = selected["ch"]
         pair = pairs[ch]
+
+        if twiddle["active"]:
+            twiddle_tick(t, sel_mean)
+            twiddle_render_status()
+            # Lap the 4th panel's own strip-chart if this run's sweep count
+            # has outgrown the display window -- same idea as the
+            # sweep_window check below, just counted in sweeps not seconds.
+            if (twiddle["sweeps"] - twiddle["sweep_origin"]) >= TREND_SWEEP_WINDOW:
+                twiddle_snapshot_trend()
 
         # Strip-chart style: fixed [0, sweep_window] x-axis, never
         # scrolling. Once a sweep fills the box, archive it as the ghost
@@ -569,9 +927,45 @@ def main():
         else:
             rms_compare_text.set_text("")
 
+        # 4th panel -- see comment at ax_trend creation. While tuning, it's
+        # a fixed-[0, TREND_SWEEP_WINDOW] strip-chart just like the panels
+        # above: the just-completed lap freezes as a faded ghost (drawn on
+        # the SAME x-range) while the current lap draws live on top, laid
+        # out by sweep number left-to-right. Idle, it's repurposed to show
+        # a trailing RMS window instead, so the ghost is hidden then.
+        if twiddle["active"]:
+            sweep_x = list(range(len(twiddle["sweep_costs"])))
+            line_trend_raw.set_color("0.4")
+            line_trend_raw.set_data(sweep_x, twiddle["sweep_costs"])
+            line_trend_best.set_data(sweep_x, twiddle["sweep_avg"])
+            line_trend_ghost_raw.set_data(twiddle["ghost_sweeps"], twiddle["ghost_costs"])
+            line_trend_ghost_best.set_data(twiddle["ghost_sweeps"], twiddle["ghost_avg"])
+            ax_trend.set_xlim(0, TREND_SWEEP_WINDOW)
+            ylim = ylim_from_values(twiddle["sweep_costs"] or twiddle["ghost_costs"])
+            if ylim:
+                ax_trend.set_ylim(*ylim)
+            ax_trend.set_ylabel("auto-tune cost (V, stddev)")
+            ax_trend.set_xlabel(f"sweep # (wraps every {TREND_SWEEP_WINDOW}) -- gray=raw, purple=running avg")
+        else:
+            recent = list(sel_rms_buf)[-TREND_RECENT_N:]
+            xs = list(range(-len(recent) + 1, 1))
+            line_trend_raw.set_data(xs, recent)
+            line_trend_best.set_data([], [])
+            line_trend_ghost_raw.set_data([], [])
+            line_trend_ghost_best.set_data([], [])
+            if xs:
+                ax_trend.set_xlim(xs[0], xs[-1] if xs[-1] > xs[0] else xs[0] + 1)
+            ylim = ylim_from_values(recent)
+            if ylim:
+                ax_trend.set_ylim(*ylim)
+            line_trend_raw.set_color(pair["color"])
+            ax_trend.set_ylabel(f"{ch} RMS, last {TREND_RECENT_N} cycles (V)")
+            ax_trend.set_xlabel("cycles ago (0 = now)")
+
         return [
             line_sel_ghost, line_sel, line_rms_ghost, line_rms, line_out_ghost, line_out,
-            value_text, rms_compare_text,
+            line_trend_ghost_raw, line_trend_raw, line_trend_ghost_best, line_trend_best,
+            value_text, rms_compare_text, twiddle_status_text,
         ]
 
     ani = animation.FuncAnimation(
